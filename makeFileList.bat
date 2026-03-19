@@ -1,0 +1,1 @@
+(for /r "F:\Master backup\Rons Multi-media\Photo and video album\Photos" %%f in (*.jpg *.jpeg *.png *.bmp *.tiff *.heic) do @echo %%f) > "W:\Photos with faces\_file_list.txt"
