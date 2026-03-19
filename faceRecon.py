@@ -3,11 +3,13 @@ import sys
 import shutil
 import cv2
 import time
+import threading
+from queue import Queue
 from multiprocessing import Pool, cpu_count
 
 # ================= CONFIG =================
 SOURCE_DIR = r"F:\Master backup\Rons Multi-media\Photo and video album\Photos"
-DEST_DIR   = r"W:\Photos with faces"
+DEST_DIR   = r"C:\Photos with faces"
 
 FILE_LIST = os.path.join(DEST_DIR, "_file_list.txt")
 
@@ -20,36 +22,35 @@ ERROR_LOG = os.path.join(DEST_DIR, "errors.txt")
 
 MODEL_PATH = "face_detection_yunet_2023mar.onnx"
 
-BAR_WIDTH = 20
-UPDATE_EVERY = 10
-FLUSH_EVERY = 200
+BAR_WIDTH = 30
+UPDATE_INTERVAL = 0.5   # seconds (prevents spam updates)
+FLUSH_EVERY = 300
 
-WORKERS = min(6, cpu_count())
-CHUNKSIZE = 50
-STALL_WARNING_SEC = 20
+WORKERS = min(4, cpu_count())
+CHUNKSIZE = 200
+PREFETCH_SIZE = 300
+
+USE_GRAYSCALE = True
+
 # =========================================
 
 cv2.utils.logging.setLogLevel(cv2.utils.logging.LOG_LEVEL_ERROR)
 
-# ================= STATUS (NO SCROLL) =================
+# ================= STATUS =================
 def status(msg):
-    sys.stdout.write("\r" + msg[:140].ljust(140))
+    width = 120
+    sys.stdout.write("\r" + msg[:width].ljust(width))
     sys.stdout.flush()
 
 # ================= SAFE WRITE =================
-def safe_append(file_path, lines, retries=3):
+def safe_append(file_path, lines):
     if not lines:
         return
-
-    for _ in range(retries):
-        try:
-            with open(file_path, "a", encoding="utf-8", errors="ignore") as f:
-                f.write("\n".join(lines) + "\n")
-            return
-        except Exception:
-            time.sleep(0.5)
-
-    status(f"[WARN] write fail: {os.path.basename(file_path)}")
+    try:
+        with open(file_path, "a", encoding="utf-8", errors="ignore") as f:
+            f.write("\n".join(lines) + "\n")
+    except:
+        pass
 
 # ================= HELPERS =================
 def load_processed():
@@ -61,7 +62,7 @@ def load_processed():
 def is_image_file(path):
     return os.path.splitext(path)[1].lower() in [".jpg", ".jpeg", ".png", ".bmp", ".tiff", ".heic"]
 
-def progress_line(processed, total, start, faces, nofaces, last_progress):
+def progress_line(processed, total, start, faces, nofaces, qsize):
     percent = processed / total if total else 0
     filled = int(BAR_WIDTH * percent)
     bar = "#" * filled + "-" * (BAR_WIDTH - filled)
@@ -70,37 +71,50 @@ def progress_line(processed, total, start, faces, nofaces, last_progress):
     speed = processed / elapsed if elapsed > 0 else 0
     eta = int((total - processed) / speed) if speed > 0 else 0
 
-    stalled = (time.time() - last_progress) > STALL_WARNING_SEC
-    stall_msg = " ⚠" if stalled else ""
+    return f"[RUN] [{bar}] {percent*100:5.1f}% {processed}/{total} F:{faces} N:{nofaces} {speed:5.1f}/s ETA:{eta}s Q:{qsize}"
 
-    return f"[RUN] [{bar}] {percent*100:4.1f}% {processed}/{total} F:{faces} N:{nofaces} {speed:.1f}/s ETA:{eta}s{stall_msg}"
+# ================= PREFETCH =================
+def prefetch_worker(file_iter, q):
+    for path in file_iter:
+        try:
+            if USE_GRAYSCALE:
+                img = cv2.imread(path, cv2.IMREAD_GRAYSCALE)
+            else:
+                img = cv2.imread(path)
+
+            if img is None:
+                q.put((path, None))
+                continue
+
+            img = cv2.resize(img, (320, 320))
+
+            if USE_GRAYSCALE:
+                img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+
+            q.put((path, img))
+
+        except:
+            q.put((path, None))
+
+    q.put(None)
 
 # ================= WORKER =================
 def init_worker():
     global detector
     detector = cv2.FaceDetectorYN.create(MODEL_PATH, "", (320, 320))
 
-def analyze_worker(path):
+def analyze_worker(item):
+    path, img = item
     try:
-        if not is_image_file(path):
-            return (path, 0)
-
-        img = cv2.imread(path)
         if img is None:
             return (path, 0)
 
-        h, w = img.shape[:2]
-
-        scale = 320 / max(h, w)
-        if scale < 1:
-            img = cv2.resize(img, None, fx=scale, fy=scale)
-
-        detector.setInputSize((img.shape[1], img.shape[0]))
+        detector.setInputSize((320, 320))
         _, faces = detector.detect(img)
 
         return (path, 0 if faces is None else len(faces))
 
-    except Exception:
+    except:
         return (path, -1)
 
 # ================= DETECT =================
@@ -113,14 +127,11 @@ def detect_faces():
         print("ERROR: ONNX model not found.")
         return
 
-    status("[INIT] Loading file list...")
+    status("[INIT] Preparing file list...")
     with open(FILE_LIST, "r") as f:
         files = [line.strip() for line in f]
 
-    status("[INIT] Loading processed...")
     processed_set = load_processed()
-
-    status("[INIT] Filtering remaining...")
     remaining = [f for f in files if f not in processed_set]
 
     total = len(remaining)
@@ -132,7 +143,7 @@ def detect_faces():
     nofaces = 0
 
     start = time.time()
-    last_progress = time.time()
+    last_update = 0
 
     single_buf = []
     group_buf = []
@@ -153,20 +164,54 @@ def detect_faces():
         processed_buf.clear()
         error_buf.clear()
 
-    status(f"[INIT] Starting {WORKERS} workers...")
+    q = Queue(maxsize=PREFETCH_SIZE)
+    t = threading.Thread(target=prefetch_worker, args=(remaining, q), daemon=True)
+    t.start()
 
-    with Pool(WORKERS, initializer=init_worker) as pool:
-        for path, face_count in pool.imap_unordered(analyze_worker, remaining, chunksize=CHUNKSIZE):
+    status(f"[INIT] Running ({WORKERS} workers)...")
 
-            last_progress = time.time()
+    pool = Pool(WORKERS, initializer=init_worker)
+    batch = []
 
-            if face_count == -1:
-                error_buf.append(path)
+    while True:
+        item = q.get()
+
+        if item is None:
+            break
+
+        batch.append(item)
+
+        if len(batch) >= CHUNKSIZE:
+            results = pool.map(analyze_worker, batch)
+
+            for path, face_count in results:
+                if face_count == -1:
+                    error_buf.append(path)
+                elif face_count > 0:
+                    faces += 1
+                    (single_buf if face_count == 1 else group_buf).append(path)
+                else:
+                    nofaces += 1
+                    noface_buf.append(path)
+
                 processed_buf.append(path)
                 processed += 1
-                continue
 
-            if face_count > 0:
+            batch.clear()
+
+            if processed % FLUSH_EVERY == 0:
+                flush()
+
+            if time.time() - last_update > UPDATE_INTERVAL or processed == total:
+                status(progress_line(processed, total, start, faces, nofaces, q.qsize()))
+                last_update = time.time()
+
+    if batch:
+        results = pool.map(analyze_worker, batch)
+        for path, face_count in results:
+            if face_count == -1:
+                error_buf.append(path)
+            elif face_count > 0:
                 faces += 1
                 (single_buf if face_count == 1 else group_buf).append(path)
             else:
@@ -176,13 +221,10 @@ def detect_faces():
             processed_buf.append(path)
             processed += 1
 
-            if processed % FLUSH_EVERY == 0:
-                flush()
-
-            if processed % UPDATE_EVERY == 0 or processed == total:
-                status(progress_line(processed, total, start, faces, nofaces, last_progress))
-
     flush()
+    pool.close()
+    pool.join()
+
     status("[DONE] Detection complete.\n")
 
 # ================= COPY =================
@@ -216,10 +258,10 @@ def copy_faces():
         for i, path in enumerate(lines, 1):
             safe_copy(path, build_dest_path(path, subfolder))
 
-            if i % UPDATE_EVERY == 0:
+            if i % 25 == 0:
                 percent = i / total
                 bar = "#" * int(BAR_WIDTH * percent) + "-" * (BAR_WIDTH - int(BAR_WIDTH * percent))
-                sys.stdout.write("\r" + f"[COPY] [{bar}] {percent*100:4.1f}% {i}/{total}".ljust(100))
+                sys.stdout.write("\r" + f"[COPY] [{bar}] {percent*100:5.1f}% {i}/{total}".ljust(120))
                 sys.stdout.flush()
 
     print("\nCopy faces complete.")
@@ -241,10 +283,10 @@ def copy_no_faces():
         dest = os.path.join(DEST, os.path.basename(path))
         safe_copy(path, dest)
 
-        if i % UPDATE_EVERY == 0:
+        if i % 25 == 0:
             percent = i / total
             bar = "#" * int(BAR_WIDTH * percent) + "-" * (BAR_WIDTH - int(BAR_WIDTH * percent))
-            sys.stdout.write("\r" + f"[COPY] [{bar}] {percent*100:4.1f}% {i}/{total}".ljust(100))
+            sys.stdout.write("\r" + f"[COPY] [{bar}] {percent*100:5.1f}% {i}/{total}".ljust(120))
             sys.stdout.flush()
 
     print("\nCopy no-faces complete.")
